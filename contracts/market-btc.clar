@@ -173,3 +173,183 @@
     (asserts! (is-valid-product-name product-name) (err err-invalid-input))
     (asserts! (is-valid-description product-description) (err err-invalid-input))
     (asserts! (> product-price u0) (err err-invalid-price))
+
+    (begin
+      (var-set product-counter product-id)
+      (ok (map-set Products product-id {
+        brand: tx-sender,
+        name: product-name,
+        description: product-description,
+        price: product-price,
+        available: true,
+        created-at: stacks-block-height,
+        is-auction: false
+      }))
+    )
+  )
+)
+
+;; Purchase a product
+(define-public (purchase-product (product-id uint))
+  (let
+    ((product (unwrap! (map-get? Products product-id) (err err-listing-not-found)))
+     (price (get price product))
+     (brand (get brand product))
+     (fee (/ (* price (var-get platform-fee)) u1000)))
+    
+    (asserts! (get available product) (err err-listing-not-found))
+    (asserts! (not (get is-auction product)) (err err-no-active-auction))
+    (asserts! (>= (stx-get-balance tx-sender) price) (err err-insufficient-funds))
+    
+    ;; Transfer platform fee
+    (unwrap! (stx-transfer? fee tx-sender contract-owner) (err err-insufficient-funds))
+    ;; Transfer payment to brand
+    (unwrap! (stx-transfer? (- price fee) tx-sender brand) (err err-insufficient-funds))
+    ;; Update product availability
+    (map-set Products product-id 
+      (merge product {available: false}))
+    (ok true)
+  )
+)
+
+;; Auction Functions
+
+;; Create auction for a product
+(define-public (create-auction
+    (auction-name (string-ascii 100))
+    (auction-description (string-ascii 500))
+    (auction-min-price uint)
+    (auction-duration uint)
+  )
+  (let
+    ((brand (unwrap! (map-get? Brands tx-sender) (err err-not-brand-owner)))
+     (product-id (+ (var-get product-counter) u1))
+     (end-block (+ stacks-block-height auction-duration)))
+    
+    ;; Validate inputs
+    (asserts! (is-valid-product-name auction-name) (err err-invalid-input))
+    (asserts! (is-valid-description auction-description) (err err-invalid-input))
+    (asserts! (>= auction-duration u10) (err err-invalid-duration))
+    (asserts! (> auction-min-price u0) (err err-invalid-price))
+
+    (begin
+      (var-set product-counter product-id)
+      (map-set Products product-id {
+        brand: tx-sender,
+        name: auction-name,
+        description: auction-description,
+        price: auction-min-price,
+        available: true,
+        created-at: stacks-block-height,
+        is-auction: true
+      })
+      (map-set Auctions product-id {
+        end-block: end-block,
+        min-price: auction-min-price,
+        highest-bid: u0,
+        highest-bidder: none,
+        is-active: true
+      })
+      (ok true))
+  )
+)
+
+;; Place bid on auction
+(define-public (place-bid (product-id uint) (bid-amount uint))
+  (let
+    ((product (unwrap! (map-get? Products product-id) (err err-listing-not-found)))
+     (auction (unwrap! (map-get? Auctions product-id) (err err-no-active-auction))))
+    
+    (asserts! (get is-active auction) (err err-auction-ended))
+    (asserts! (<= stacks-block-height (get end-block auction)) (err err-auction-ended))
+    (asserts! (>= bid-amount (get min-price auction)) (err err-bid-too-low))
+    (asserts! (> bid-amount (get highest-bid auction)) (err err-bid-too-low))
+    (asserts! (>= (stx-get-balance tx-sender) bid-amount) (err err-insufficient-funds))
+    
+    ;; Return funds to previous bidder if exists
+    (match (get highest-bidder auction)
+      prev-bidder (unwrap! (stx-transfer? (get highest-bid auction) contract-owner prev-bidder) (err err-insufficient-funds))
+      true)
+    
+    ;; Accept new bid
+    (unwrap! (stx-transfer? bid-amount tx-sender contract-owner) (err err-insufficient-funds))
+    
+    ;; Update auction
+    (ok (map-set Auctions product-id
+      (merge auction {
+        highest-bid: bid-amount,
+        highest-bidder: (some tx-sender)
+      })))
+  )
+)
+
+;; End auction
+(define-public (end-auction (product-id uint))
+  (let
+    ((product (unwrap! (map-get? Products product-id) (err err-listing-not-found)))
+     (auction (unwrap! (map-get? Auctions product-id) (err err-no-active-auction)))
+     (brand (get brand product)))
+    
+    (asserts! (get is-active auction) (err err-auction-ended))
+    (asserts! (>= stacks-block-height (get end-block auction)) (err err-auction-ended))
+    
+    (match (get highest-bidder auction)
+      winner (let ((bid-amount (get highest-bid auction))
+                   (fee (/ (* bid-amount (var-get platform-fee)) u1000)))
+        ;; Transfer platform fee
+        (unwrap! (stx-transfer? fee contract-owner contract-owner) (err err-insufficient-funds))
+        ;; Transfer payment to brand
+        (unwrap! (stx-transfer? (- bid-amount fee) contract-owner brand) (err err-insufficient-funds))
+        ;; Update product status
+        (map-set Products product-id 
+          (merge product {available: false}))
+        ;; Close auction
+        (ok (map-set Auctions product-id
+          (merge auction {is-active: false}))))
+      (err err-no-active-auction))
+  )
+)
+
+;; Review System
+
+;; Add a review
+(define-public (add-review 
+    (target-product-id uint)
+    (review-rating uint)
+    (review-comment (string-ascii 200)))
+  (let
+    ((product (unwrap! (map-get? Products target-product-id) 
+              (err err-listing-not-found))))
+    
+    ;; Validate inputs
+    (asserts! (<= review-rating u5) (err err-invalid-rating))
+    (asserts! (> review-rating u0) (err err-invalid-rating))
+    (asserts! (is-valid-comment review-comment) (err err-invalid-input))
+    
+    (ok (map-set Reviews 
+      {product-id: target-product-id, reviewer: tx-sender}
+      {
+        rating: review-rating,
+        comment: review-comment,
+        timestamp: stacks-block-height
+      }))
+  )
+)
+
+;; Read-only Functions
+
+(define-read-only (get-product (product-id uint))
+  (ok (map-get? Products product-id))
+)
+
+(define-read-only (get-brand (brand principal))
+  (ok (map-get? Brands brand))
+)
+
+(define-read-only (get-review (product-id uint) (reviewer principal))
+  (ok (map-get? Reviews {product-id: product-id, reviewer: reviewer}))
+)
+
+(define-read-only (get-auction (product-id uint))
+  (ok (map-get? Auctions product-id))
+)
